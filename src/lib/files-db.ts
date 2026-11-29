@@ -56,6 +56,38 @@ export interface AttachmentRecord {
 	createdAt: number;
 }
 
+/** An attachment without its bytes: enough to list it in the tree. */
+export type AttachmentMeta = Omit<AttachmentRecord, "blob">;
+
+/**
+ * An attachment as it sits in the store. WebKit refuses to store Blobs in
+ * IndexedDB in private (ephemeral) sessions: the transaction fails. There the
+ * bytes are stored as an ArrayBuffer instead, and readers get a Blob rebuilt
+ * from them, so nothing outside this module sees the difference.
+ */
+type StoredAttachment = AttachmentMeta & { blob?: Blob; bytes?: ArrayBuffer };
+
+function fromStored(stored: StoredAttachment): AttachmentRecord {
+	const { bytes, blob, ...meta } = stored;
+	return { ...meta, blob: blob ?? new Blob(bytes ? [bytes] : [], { type: meta.mimeType }) };
+}
+
+function toMeta(stored: StoredAttachment): AttachmentMeta {
+	const { bytes: _bytes, blob: _blob, ...meta } = stored;
+	return meta;
+}
+
+async function putAttachment(record: StoredAttachment): Promise<void> {
+	const db = await openDb();
+	try {
+		const tx = db.transaction(ATTACHMENTS_STORE, "readwrite");
+		tx.objectStore(ATTACHMENTS_STORE).put(record);
+		await transactionDone(tx);
+	} finally {
+		db.close();
+	}
+}
+
 function requestToPromise<T>(request: IDBRequest<T>): Promise<T> {
 	return new Promise((resolve, reject) => {
 		request.onsuccess = () => resolve(request.result);
@@ -263,7 +295,6 @@ export async function getLatestFile(): Promise<FileNode | undefined> {
  * soon as the id is available.
  */
 export async function saveAttachment(file: File, nodeId: string | null): Promise<AttachmentRecord> {
-	const db = await openDb();
 	const record: AttachmentRecord = {
 		id: crypto.randomUUID(),
 		nodeId,
@@ -273,10 +304,13 @@ export async function saveAttachment(file: File, nodeId: string | null): Promise
 		blob: file,
 		createdAt: Date.now(),
 	};
-	const tx = db.transaction(ATTACHMENTS_STORE, "readwrite");
-	tx.objectStore(ATTACHMENTS_STORE).put(record);
-	await transactionDone(tx);
-	db.close();
+	try {
+		await putAttachment(record);
+	} catch {
+		// Blob storage refused (WebKit private session): keep the bytes instead.
+		const { blob: _blob, ...meta } = record;
+		await putAttachment({ ...meta, bytes: await file.arrayBuffer() });
+	}
 	return record;
 }
 
@@ -284,9 +318,11 @@ export async function saveAttachment(file: File, nodeId: string | null): Promise
 export async function getAttachment(attachmentId: string): Promise<AttachmentRecord | undefined> {
 	const db = await openDb();
 	const tx = db.transaction(ATTACHMENTS_STORE, "readonly");
-	const result = await requestToPromise(tx.objectStore(ATTACHMENTS_STORE).get(attachmentId));
+	const result = await requestToPromise<StoredAttachment | undefined>(
+		tx.objectStore(ATTACHMENTS_STORE).get(attachmentId),
+	);
 	db.close();
-	return result;
+	return result && fromStored(result);
 }
 
 /**
@@ -297,11 +333,13 @@ export async function getAttachment(attachmentId: string): Promise<AttachmentRec
 export async function listAttachments(nodeId: string): Promise<AttachmentRecord[]> {
 	const db = await openDb();
 	const tx = db.transaction(ATTACHMENTS_STORE, "readonly");
-	const all = await requestToPromise(
+	const all = await requestToPromise<StoredAttachment[]>(
 		tx.objectStore(ATTACHMENTS_STORE).index("nodeId").getAll(nodeId),
 	);
 	db.close();
-	return all.sort((a, b) => a.createdAt - b.createdAt || a.name.localeCompare(b.name));
+	return all
+		.map(fromStored)
+		.sort((a, b) => a.createdAt - b.createdAt || a.name.localeCompare(b.name));
 }
 
 /** Hooks up to a file attachments created when the id was not yet known. */
@@ -311,7 +349,8 @@ export async function adoptAttachments(attachmentIds: string[], nodeId: string):
 	const tx = db.transaction(ATTACHMENTS_STORE, "readwrite");
 	const store = tx.objectStore(ATTACHMENTS_STORE);
 	for (const attachmentId of attachmentIds) {
-		const existing = await requestToPromise<AttachmentRecord | undefined>(store.get(attachmentId));
+		// Re-stored exactly as read (Blob or bytes): see StoredAttachment.
+		const existing = await requestToPromise<StoredAttachment | undefined>(store.get(attachmentId));
 		if (existing) store.put({ ...existing, nodeId });
 	}
 	await transactionDone(tx);
@@ -329,4 +368,13 @@ export async function deleteAttachments(attachmentIds: string[]): Promise<void> 
 	}
 	await transactionDone(tx);
 	db.close();
+}
+
+/** Metadata (no blobs) of every attachment already linked to a file. */
+export async function listAllAttachmentMeta(): Promise<AttachmentMeta[]> {
+	const db = await openDb();
+	const tx = db.transaction(ATTACHMENTS_STORE, "readonly");
+	const all = await requestToPromise<StoredAttachment[]>(tx.objectStore(ATTACHMENTS_STORE).getAll());
+	db.close();
+	return all.filter((record) => record.nodeId !== null).map(toMeta);
 }

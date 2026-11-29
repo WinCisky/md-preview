@@ -289,10 +289,54 @@ const alertExtension: TokenizerAndRendererExtension = {
 	},
 };
 
+/**
+ * Image with an explicit size, `![alt](src =WIDTHxHEIGHT)` (either dimension
+ * may be omitted: `=250x`, `=x80`), the syntax used by several markdown
+ * flavours. An optional title goes before the size: `![alt](src "title" =100x)`.
+ * Images without a size keep going through marked's own image rule.
+ */
+const SIZED_IMAGE = /^!\[([^\]]*)\]\(\s*<?([^\s>)]+)>?(?:\s+"([^"]*)")?\s+=(\d*)x(\d*)\s*\)/;
+
+function escapeAttr(value: string): string {
+	return value
+		.replace(/&/g, "&amp;")
+		.replace(/"/g, "&quot;")
+		.replace(/</g, "&lt;")
+		.replace(/>/g, "&gt;");
+}
+
+const sizedImageExtension: TokenizerAndRendererExtension = {
+	name: "sizedImage",
+	level: "inline",
+	start(src) {
+		return src.indexOf("![");
+	},
+	tokenizer(src) {
+		const match = SIZED_IMAGE.exec(src);
+		if (!match || (!match[4] && !match[5])) return undefined;
+		return {
+			type: "sizedImage",
+			raw: match[0],
+			text: match[1],
+			href: match[2],
+			title: match[3] ?? null,
+			width: match[4],
+			height: match[5],
+		};
+	},
+	renderer(token) {
+		let html = `<img src="${escapeAttr(token.href)}" alt="${escapeAttr(token.text)}"`;
+		if (token.title) html += ` title="${escapeAttr(token.title)}"`;
+		if (token.width) html += ` width="${token.width}"`;
+		if (token.height) html += ` height="${token.height}"`;
+		return html + ">";
+	},
+};
+
 // A dedicated `marked` instance (not the package's global export) so as not to
 // affect any other consumers of "marked" in the app.
 export const marked = new Marked(
-	{ extensions: [scriptExtension("sub", "~"), scriptExtension("sup", "^"), highlightExtension, definitionListExtension, alertExtension] },
+	{ extensions: [scriptExtension("sub", "~"), scriptExtension("sup", "^"), highlightExtension, definitionListExtension, alertExtension, sizedImageExtension] },
 	markedHighlight({
 		langPrefix: "hljs language-",
 		highlight(code, lang) {

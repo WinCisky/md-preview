@@ -9,19 +9,31 @@
  * siblings.
  */
 
-import { SvelteSet } from "svelte/reactivity";
+import { SvelteMap, SvelteSet } from "svelte/reactivity";
 import {
 	ROOT_ID,
 	createNode,
 	deleteNode,
 	getLatestFile,
+	listAllAttachmentMeta,
+	listAttachments,
 	listNodes,
 	moveNode,
 	renameNode,
 	setNodeExpanded,
+	type AttachmentMeta,
 	type FileNode,
 	type NodeType,
 } from "$lib/files-db";
+import {
+	currentLocation,
+	readHistoryState,
+	readLocation,
+	sameLocation,
+	setCurrentLocation,
+	writeLocation,
+	type Location,
+} from "$lib/navigation";
 import { searchDocuments, type DocumentResult } from "$lib/content-search";
 
 /** A range of the document to select and scroll into view once it is open. */
@@ -119,6 +131,17 @@ let searchContent = $state(false);
  */
 let draft = $state<{ id: string; content: string } | null>(null);
 const expanded = new SvelteSet<string>();
+/** Attachments per document (metadata only), shown under the file rows. */
+const attachmentsByNode = new SvelteMap<string, AttachmentMeta[]>();
+/** Documents whose attachment list is open in the sidebar (not persisted). */
+const attachmentsExpanded = new SvelteSet<string>();
+/** The attachment shown in the full-pane viewer, if any. */
+let viewingAttachment = $state<{ nodeId: string; attachmentId: string } | null>(null);
+let popstateInstalled = false;
+
+function byName(a: AttachmentMeta, b: AttachmentMeta) {
+	return a.name.localeCompare(b.name) || a.createdAt - b.createdAt;
+}
 
 /**
  * The dragged node. A plain variable and not reactive state: during
@@ -321,13 +344,118 @@ export const fileTree = {
 			});
 			await reload();
 		}
+		await this.refreshAllAttachments();
+		if (!popstateInstalled && typeof window !== "undefined") {
+			popstateInstalled = true;
+			window.addEventListener("popstate", (event) => {
+				this.applyLocation(readHistoryState(event.state) ?? readLocation());
+			});
+		}
+		const fromUrl = readLocation();
+		const fromUrlNode = findNode(fromUrl.doc ?? null);
+		if (fromUrlNode?.type === "file") {
+			this.applyLocation(fromUrl, "replace");
+			return;
+		}
 		const lastOpened = findNode(readLastOpened());
 		if (lastOpened?.type === "file") {
-			this.open(lastOpened.id);
+			this.open(lastOpened.id, undefined, "replace");
 			return;
 		}
 		const latest = await getLatestFile();
-		if (latest) this.open(latest.id);
+		if (latest) this.open(latest.id, undefined, "replace");
+	},
+
+	/** Brings the app to a location; `mode` is how it is recorded in history. */
+	applyLocation(location: Location, mode: "none" | "replace" | "push" = "none") {
+		const node = findNode(location.doc ?? null);
+		if (!node || node.type !== "file") {
+			// Stale entry (the document was deleted): show the current one.
+			viewingAttachment = null;
+			if (activeFileId) writeLocation({ doc: activeFileId }, "replace");
+			return;
+		}
+		if (activeFileId !== node.id) {
+			selectedId = node.id;
+			activeFileId = node.id;
+			writeLastOpened(node.id);
+			onOpenFile?.(node);
+		}
+		const att = location.att
+			? attachmentsByNode.get(node.id)?.find((a) => a.id === location.att)
+			: undefined;
+		viewingAttachment = att ? { nodeId: node.id, attachmentId: att.id } : null;
+		if (att) attachmentsExpanded.add(node.id);
+		const resolved: Location = { doc: node.id, att: att?.id };
+		if (mode !== "none") writeLocation(resolved, mode);
+		setCurrentLocation(resolved);
+	},
+
+	get viewingAttachment() {
+		return viewingAttachment;
+	},
+
+	attachmentsOf(nodeId: string): AttachmentMeta[] {
+		return attachmentsByNode.get(nodeId) ?? [];
+	},
+
+	isAttachmentsExpanded(nodeId: string): boolean {
+		return attachmentsExpanded.has(nodeId);
+	},
+
+	toggleAttachments(nodeId: string) {
+		if (attachmentsExpanded.has(nodeId)) attachmentsExpanded.delete(nodeId);
+		else attachmentsExpanded.add(nodeId);
+	},
+
+	async refreshAllAttachments(): Promise<void> {
+		attachmentsByNode.clear();
+		for (const meta of await listAllAttachmentMeta()) {
+			const list = attachmentsByNode.get(meta.nodeId!) ?? [];
+			list.push(meta);
+			attachmentsByNode.set(meta.nodeId!, list);
+		}
+		for (const [id, list] of attachmentsByNode) attachmentsByNode.set(id, list.sort(byName));
+	},
+
+	async refreshAttachments(nodeId: string): Promise<void> {
+		const list = (await listAttachments(nodeId)).map(({ blob: _blob, ...meta }) => meta);
+		if (list.length > 0) attachmentsByNode.set(nodeId, list.sort(byName));
+		else attachmentsByNode.delete(nodeId);
+		if (viewingAttachment?.nodeId === nodeId && !list.some((a) => a.id === viewingAttachment!.attachmentId)) {
+			viewingAttachment = null;
+		}
+	},
+
+	/** Opens an attachment in the viewer, opening its document first if needed. */
+	openAttachment(nodeId: string, attachmentId: string, mode: "push" | "replace" = "push") {
+		const node = findNode(nodeId);
+		if (!node) return;
+		selectedId = nodeId;
+		if (activeFileId !== nodeId) {
+			activeFileId = nodeId;
+			writeLastOpened(nodeId);
+			onOpenFile?.(node);
+		}
+		// Switching between attachments of the same document replaces the entry,
+		// so a single Back always returns to the document.
+		const switching = viewingAttachment?.nodeId === nodeId;
+		viewingAttachment = { nodeId, attachmentId };
+		attachmentsExpanded.add(nodeId);
+		const location = { doc: nodeId, att: attachmentId };
+		if (!sameLocation(location, currentLocation())) {
+			writeLocation(location, switching ? "replace" : mode);
+		}
+		setCurrentLocation(location);
+	},
+
+	/** Leaves the viewer without adding a history entry. */
+	closeAttachment() {
+		if (!viewingAttachment) return;
+		const doc = viewingAttachment.nodeId;
+		viewingAttachment = null;
+		writeLocation({ doc }, "replace");
+		setCurrentLocation({ doc });
 	},
 
 	select(nodeId: string) {
@@ -338,13 +466,17 @@ export const fileTree = {
 	 * Selects a file and asks the editor to open it, optionally selecting and
 	 * scrolling to `reveal` (a search match).
 	 */
-	open(nodeId: string, reveal?: Reveal) {
+	open(nodeId: string, reveal?: Reveal, mode: "push" | "replace" = "push") {
 		const node = findNode(nodeId);
 		if (!node || node.type !== "file") return;
 		selectedId = nodeId;
 		activeFileId = nodeId;
+		viewingAttachment = null;
 		writeLastOpened(nodeId);
 		onOpenFile?.(node, reveal);
+		const location = { doc: nodeId };
+		if (!sameLocation(location, currentLocation())) writeLocation(location, mode);
+		setCurrentLocation(location);
 	},
 
 	/**
@@ -435,10 +567,15 @@ export const fileTree = {
 
 		await deleteNode(nodeId);
 		await reload();
+		for (const id of removedIds) {
+			attachmentsByNode.delete(id);
+			attachmentsExpanded.delete(id);
+		}
 
 		if (closingActiveFile) {
+			viewingAttachment = null;
 			const latest = await getLatestFile();
-			if (latest) this.open(latest.id);
+			if (latest) this.open(latest.id, undefined, "replace");
 		}
 		return true;
 	},

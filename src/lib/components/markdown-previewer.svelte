@@ -14,6 +14,11 @@
 	import TreeRenameInput from "$lib/components/tree-rename-input.svelte";
 	import DownloadIcon from "@lucide/svelte/icons/download";
 	import PaperclipIcon from "@lucide/svelte/icons/paperclip";
+	import KeyboardIcon from "@lucide/svelte/icons/keyboard";
+	import AttachmentViewer from "$lib/components/attachment-viewer.svelte";
+	import ShortcutsDialog from "$lib/components/shortcuts-dialog.svelte";
+	import { SHORTCUTS, matches } from "$lib/shortcuts";
+	import { indentLines, insertLink, wrapSelection } from "$lib/editor-format";
 	import * as Resizable from "$lib/components/ui/resizable/index.js";
 	import * as Sidebar from "$lib/components/ui/sidebar/index.js";
 	import { SIDEBAR_COOKIE_NAME } from "$lib/components/ui/sidebar/constants.js";
@@ -65,6 +70,7 @@
 
 	// Inline rename of the open file from the editor header (double click).
 	let renamingTitle = $state(false);
+	let shortcutsOpen = $state(false);
 
 	let saveTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -473,6 +479,7 @@
 				if (currentFileId === null) pendingAttachmentIds.push(attachment.id);
 				snippets.push(attachmentMarkdown(attachment));
 			}
+			if (currentFileId) fileTree.refreshAttachments(currentFileId).catch(() => {});
 
 			// The reference goes on a line of its own: appended to an already
 			// occupied line it would be absorbed by whatever precedes it (an
@@ -502,7 +509,9 @@
 		if (pendingAttachmentIds.length === 0) return;
 		const ids = pendingAttachmentIds;
 		pendingAttachmentIds = [];
-		adoptAttachments(ids, nodeId).catch((err) => {
+		adoptAttachments(ids, nodeId)
+			.then(() => fileTree.refreshAttachments(nodeId))
+			.catch((err) => {
 			console.error("Could not link attachments to the file:", err);
 		});
 	}
@@ -529,6 +538,7 @@
 		if (stale.length > 0) {
 			await deleteAttachments(stale.map((attachment) => attachment.id));
 		}
+		await fileTree.refreshAttachments(nodeId);
 	}
 
 	function performPendingSave(nodeId: string | null, text: string) {
@@ -727,6 +737,60 @@
 		};
 	});
 
+	function isTextField(target: EventTarget | null): boolean {
+		return target instanceof HTMLElement && (target.matches("input, textarea, select") || target.isContentEditable);
+	}
+
+	function handleKeydown(event: KeyboardEvent) {
+		if (event.defaultPrevented || event.isComposing) return;
+		const is = (id: string) => matches(event, SHORTCUTS.find((s) => s.id === id)!.keys);
+		const run = (action: () => void) => {
+			event.preventDefault();
+			action();
+		};
+
+		const textarea = event.target === textareaEl ? textareaEl : null;
+		if (textarea) {
+			if (is("italic")) return run(() => wrapSelection(textarea, "*"));
+			if (is("bold")) return run(() => wrapSelection(textarea, "**"));
+			if (is("code")) return run(() => wrapSelection(textarea, "`"));
+			if (is("link")) return run(() => insertLink(textarea));
+			if (is("indent")) return run(() => indentLines(textarea, false));
+			if (is("outdent")) return run(() => indentLines(textarea, true));
+		}
+
+		if (is("save")) return run(flushPendingSave);
+		if (is("search")) {
+			return run(() => {
+				sidebarOpen = true;
+				window.dispatchEvent(new CustomEvent("md-preview:focus-search"));
+			});
+		}
+		if (is("new-file")) return run(() => void fileTree.create("file").catch(console.error));
+		// Not inside text fields: there Alt/Option+arrows move by word (macOS).
+		if (is("back") && !isTextField(event.target)) return run(() => history.back());
+		if (is("forward") && !isTextField(event.target)) return run(() => history.forward());
+		if (is("help") || (event.key === "?" && !isTextField(event.target))) {
+			return run(() => (shortcutsOpen = true));
+		}
+		if (is("export-md")) return run(() => void downloadMarkdown());
+		if (is("print")) {
+			return run(() => {
+				fileTree.closeAttachment();
+				tick().then(downloadPdf);
+			});
+		}
+		if (is("close-attachment") && fileTree.viewingAttachment && !isTextField(event.target)) {
+			return run(backFromAttachment);
+		}
+	}
+
+	/** Back from the viewer: pops the history entry the viewer pushed. */
+	function backFromAttachment() {
+		if (history.state?.att) history.back();
+		else fileTree.closeAttachment();
+	}
+
 	function downloadPdf() {
 		window.print();
 	}
@@ -810,6 +874,8 @@
 </script>
 
 <ModeWatcher />
+<svelte:window onkeydown={handleKeydown} />
+<ShortcutsDialog bind:open={shortcutsOpen} />
 
 
 <!-- h-svh (not h-screen/100vh): the "small" viewport height treats the mobile
@@ -825,7 +891,13 @@
   <AppSidebar />
   <main class="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden print:min-h-0 print:overflow-visible">
 		<div class="flex min-h-0 flex-1 flex-col print:h-auto print:min-h-0">
-			<div class="min-h-0 flex-1 print:hidden">
+			{#if fileTree.viewingAttachment}
+				<div class="min-h-0 flex-1 print:hidden">
+					<AttachmentViewer attachmentId={fileTree.viewingAttachment.attachmentId} onback={backFromAttachment} />
+				</div>
+			{/if}
+			<!-- Hidden, not unmounted, while an attachment is viewed: the editor keeps its state. -->
+			<div class={cn("min-h-0 flex-1 print:hidden", fileTree.viewingAttachment && "hidden")}>
 				<Resizable.PaneGroup
 					direction={isNarrow ? "vertical" : "horizontal"}
 					autoSaveId={isNarrow ? "markdown-previewer-layout-vertical" : "markdown-previewer-layout"}
@@ -895,6 +967,15 @@
 									<Button size="sm" aria-label="Download PDF" onclick={downloadPdf}>
 										<DownloadIcon />
 										.pdf
+									</Button>
+									<Button
+										size="sm"
+										variant="ghost"
+										aria-label="Keyboard shortcuts"
+										title="Keyboard shortcuts"
+										onclick={() => (shortcutsOpen = true)}
+									>
+										<KeyboardIcon />
 									</Button>
 								</div>
 							</div>

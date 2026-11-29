@@ -3,6 +3,9 @@
 	import * as ContextMenu from "$lib/components/ui/context-menu/index.js";
 	import FileIcon from "@lucide/svelte/icons/file";
 	import FileClockIcon from "@lucide/svelte/icons/file-clock";
+	import PaperclipIcon from "@lucide/svelte/icons/paperclip";
+	import { slide } from "svelte/transition";
+	import SidebarAttachment from "./sidebar-attachment.svelte";
 	import TreeMenuItems from "./tree-menu-items.svelte";
 	import TreeRenameInput from "./tree-rename-input.svelte";
 	import { fileTree, isOldFile, type TreeNode } from "$lib/file-tree.svelte";
@@ -21,6 +24,8 @@
 	// Not updated over time while the page stays open: good enough for a
 	// "not touched in a month" hint.
 	const old = $derived(isOldFile(node));
+	const attachments = $derived(fileTree.attachmentsOf(node.id));
+	const attachmentsOpen = $derived(fileTree.isAttachmentsExpanded(node.id));
 
 	function handleDragStart(event: DragEvent) {
 		fileTree.startDrag(node.id);
@@ -69,8 +74,39 @@
 					<FileIcon class="size-4" />
 				{/if}
 				<span class="truncate pl-1">{node.name}</span>
+				{#if attachments.length > 0}
+					<span
+						role="button"
+						tabindex="0"
+						aria-label="Show attachments"
+						aria-expanded={attachmentsOpen}
+						title="{attachments.length} attachment{attachments.length === 1 ? '' : 's'}"
+						data-testid="tree-attachments-toggle"
+						class="text-muted-foreground hover:text-foreground ml-auto shrink-0 rounded p-0.5"
+						onclick={(event) => {
+							event.stopPropagation();
+							fileTree.toggleAttachments(node.id);
+						}}
+						onkeydown={(event) => {
+							if (event.key === "Enter" || event.key === " ") {
+								event.preventDefault();
+								event.stopPropagation();
+								fileTree.toggleAttachments(node.id);
+							}
+						}}
+					>
+						<PaperclipIcon class="size-3.5" />
+					</span>
+				{/if}
 			</Button>
 		{/if}
 	</ContextMenu.Trigger>
 	<TreeMenuItems {node} />
 </ContextMenu.Root>
+{#if attachmentsOpen && attachments.length > 0}
+	<ul transition:slide={{ duration: 200 }} class="ml-2 flex flex-col border-l pl-3">
+		{#each attachments as attachment (attachment.id)}
+			<li class="flex flex-col"><SidebarAttachment {attachment} /></li>
+		{/each}
+	</ul>
+{/if}

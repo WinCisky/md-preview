@@ -24,6 +24,18 @@
 	let searchOpen = $state(false);
 	let searchInput = $state<HTMLInputElement | null>(null);
 
+	// Ctrl+K (handled by the previewer) asks the sidebar to open and focus search.
+	$effect(() => {
+		const focusSearch = async () => {
+			searchOpen = true;
+			await tick();
+			searchInput?.focus();
+			searchInput?.select();
+		};
+		window.addEventListener("md-preview:focus-search", focusSearch);
+		return () => window.removeEventListener("md-preview:focus-search", focusSearch);
+	});
+
 	async function toggleSearch() {
 		searchOpen = !searchOpen;
 		if (searchOpen) {

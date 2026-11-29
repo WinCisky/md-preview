@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { waitForHydration } from './helpers';
+import { gotoEditor, waitForHydration } from './helpers';
 
 test.describe('Markdown Previewer', () => {
 	test('shows default markdown rendered in the preview pane', async ({ page }) => {
@@ -340,5 +340,15 @@ test.describe('Markdown Previewer', () => {
 			});
 			expect(atBottom).toBe(true);
 		}).toPass();
+	});
+
+	test('images accept an explicit size', async ({ page }) => {
+		await gotoEditor(page);
+		await page.locator('#markdown-input').fill('![a](https://example.com/x.png =100x20)\n\n![b](https://example.com/y.png =250x)');
+		const imgs = page.locator('#preview-pane img');
+		await expect(imgs.first()).toHaveAttribute('width', '100');
+		await expect(imgs.first()).toHaveAttribute('height', '20');
+		await expect(imgs.nth(1)).toHaveAttribute('width', '250');
+		await expect(imgs.nth(1)).not.toHaveAttribute('height', /.*/);
 	});
 });

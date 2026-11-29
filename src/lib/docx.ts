@@ -357,6 +357,8 @@ class DocxWriter {
 				return this.link(token as Tokens.Link, style);
 			case "image":
 				return this.image(token as Tokens.Image, style);
+			case "sizedImage":
+				return this.image(token as unknown as Tokens.Image, style, Number(token.width) || 0, Number(token.height) || 0);
 			case "html":
 				return /^<br\s*\/?>$/i.test(token.text.trim()) ? "<w:r><w:br/></w:r>" : "";
 			case "checkbox":
@@ -379,7 +381,7 @@ class DocxWriter {
 		return `<w:hyperlink r:id="${relId}" w:history="1">${runs}</w:hyperlink>`;
 	}
 
-	private image(token: Tokens.Image, style: RunStyle): string {
+	private image(token: Tokens.Image, style: RunStyle, width = 0, height = 0): string {
 		const alt = decodeEntities(token.text ?? "");
 		const image = this.images.get(token.href);
 		if (!image) return alt ? this.run(`[${alt}]`, { ...style, italic: true }) : "";
@@ -391,8 +393,15 @@ class DocxWriter {
 		}
 
 		// Natural size at 96 dpi, scaled down to fit the page.
-		let cx = image.width * EMU_PER_PX;
-		let cy = image.height * EMU_PER_PX;
+		// An explicit size wins; with only one side given the other keeps the
+		// aspect ratio.
+		let w = image.width;
+		let h = image.height;
+		if (width && height) [w, h] = [width, height];
+		else if (width) [w, h] = [width, (image.height * width) / image.width];
+		else if (height) [w, h] = [(image.width * height) / image.height, height];
+		let cx = w * EMU_PER_PX;
+		let cy = h * EMU_PER_PX;
 		const scale = Math.min(
 			1,
 			(Math.max(this.availableWidth, 1440) * EMU_PER_TWIP) / cx,
@@ -760,7 +769,7 @@ export async function buildDocx(markdown: string, options: DocxOptions): Promise
 
 	const hrefs = new Set<string>();
 	marked.walkTokens(tokens, (token) => {
-		if (token.type === "image" && token.href) hrefs.add(token.href);
+		if ((token.type === "image" || token.type === "sizedImage") && token.href) hrefs.add(token.href);
 	});
 	const images = new Map<string, EmbeddedImage | null>();
 	await Promise.all(

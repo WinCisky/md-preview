@@ -113,8 +113,13 @@ test.describe('File tree', () => {
 			expect(nodes.find((node) => node.name === 'welcome')!.parentId).toBe(folder.id);
 		}).toPass();
 
-		// The folder opens by itself on drop, so the row is visible again.
-		await expect(page.locator('[data-name="welcome"]')).toBeVisible();
+		// The folder opens by itself on drop, so the row is visible again, this
+		// time inside it. Waiting for the nested row (not just any "welcome" row)
+		// makes sure the tree has reloaded: the database is written first, and a
+		// drag started before the reload would still see the file in the root.
+		await expect(
+			page.locator('[data-testid="tree-folder"][data-name="drafts"] ~ ul [data-name="welcome"]')
+		).toBeVisible();
 		expect(await dragTreeNode(page, 'welcome', null)).toBe(true);
 		await expect(async () => {
 			const nodes = await readNodes(page);
@@ -297,23 +302,35 @@ test.describe('File tree', () => {
 
 		// Synthetic events: the DataTransfer is kept on window between the
 		// dragover and the drop so the highlight can be asserted in between.
+		// Like a real drag, "dragover" keeps firing (every 50ms) until the drop:
+		// the app clears the highlight shortly after the last one, so a single
+		// event would let it vanish before a slow browser gets to the assertion.
+		type DragState = { __dt: DataTransfer; __dragover: ReturnType<typeof setInterval> };
 		const accepted = await page.evaluate(() => {
 			const target = document.querySelector<HTMLElement>('[data-name="drafts"]')!;
 			const dataTransfer = new DataTransfer();
 			dataTransfer.items.add(new File(['# Imported\n\nfrom disk'], 'notes.md', { type: '' }));
 			dataTransfer.items.add(new File(['ignored'], 'photo.png', { type: 'image/png' }));
-			(window as unknown as { __dt: DataTransfer }).__dt = dataTransfer;
-			const event = new DragEvent('dragover', { dataTransfer, bubbles: true, cancelable: true });
-			target.dispatchEvent(event);
-			return event.defaultPrevented;
+			const state = window as unknown as DragState;
+			state.__dt = dataTransfer;
+			const fire = () => {
+				const event = new DragEvent('dragover', { dataTransfer, bubbles: true, cancelable: true });
+				target.dispatchEvent(event);
+				return event.defaultPrevented;
+			};
+			state.__dragover = setInterval(fire, 50);
+			return fire();
 		});
 		expect(accepted).toBe(true);
 		await expect(page.locator('[data-name="drafts"]')).toHaveAttribute('data-drop-target', '');
 
 		await page.evaluate(() => {
 			const target = document.querySelector<HTMLElement>('[data-name="drafts"]')!;
-			const dataTransfer = (window as unknown as { __dt: DataTransfer }).__dt;
-			target.dispatchEvent(new DragEvent('drop', { dataTransfer, bubbles: true, cancelable: true }));
+			const state = window as unknown as DragState;
+			clearInterval(state.__dragover);
+			target.dispatchEvent(
+				new DragEvent('drop', { dataTransfer: state.__dt, bubbles: true, cancelable: true })
+			);
 		});
 
 		await expect(page.getByTestId('active-file-name')).toHaveText('notes');
